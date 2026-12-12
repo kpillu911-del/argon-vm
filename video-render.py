@@ -10,7 +10,9 @@ Zero GPL source code copied; invokes system `ffmpeg` binary via subprocess.
 """
 
 import argparse
+import base64
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -19,6 +21,8 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import urllib.parse
+import re
 from pathlib import Path
 
 
@@ -38,8 +42,18 @@ def check_ffmpeg() -> None:
 def synthesize_voice_if_needed(script_text: str, audio_out: Path, total_duration: float) -> Path:
     clean = " ".join(line.strip() for line in script_text.splitlines() if line.strip())
     if clean:
+        # v8: sabse achhi free Hindi awaaz — Microsoft edge-tts neural (hi-IN), dheere + bhaav ke saath
+        for voice in ("hi-IN-MadhurNeural", "hi-IN-SwaraNeural"):
+            try:
+                run_cmd([sys.executable, "-m", "edge_tts", "--voice", voice, "--rate=-8%",
+                         "--text", clean[:1800], "--write-media", str(audio_out)])
+                if audio_out.exists() and audio_out.stat().st_size > 2000:
+                    print(f"[ffmpeg-runner] edge-tts voice {voice} OK")
+                    return audio_out
+            except Exception as e:
+                print(f"[ffmpeg-runner] edge-tts {voice} fail: {e}")
         if shutil.which("espeak-ng"):
-            run_cmd(["espeak-ng", "-s", "145", "-w", str(audio_out), clean])
+            run_cmd(["espeak-ng", "-v", "hi", "-s", "135", "-w", str(audio_out), clean])
             return audio_out
         if shutil.which("espeak"):
             run_cmd(["espeak", "-s", "145", "-w", str(audio_out), clean])
@@ -56,6 +70,50 @@ def synthesize_voice_if_needed(script_text: str, audio_out: Path, total_duration
     return audio_out
 
 
+
+def _download(url: str, dest: Path, timeout: int = 40) -> bool:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "ArgonRender/8.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read()
+        if len(data) > 20000:
+            dest.write_bytes(data)
+            return True
+    except Exception as e:
+        print(f"[ffmpeg-runner] download fail {url[:80]}: {e}")
+    return False
+
+def fetch_stock_footage(prompt_text: str, dest: Path) -> bool:
+    """Asli camera footage free me: Wikimedia Commons (bina key). Scene ke shabd se video dhundho."""
+    words = [w for w in re.findall(r"[a-zA-Z]{3,}", prompt_text.lower())
+             if w not in ("the","and","with","scene","video","dark","cinematic","style","shot","camera")]
+    for query in [" ".join(words[:3]), " ".join(words[:2]), words[0] if words else "nature"]:
+        if not query.strip():
+            continue
+        try:
+            api = ("https://commons.wikimedia.org/w/api.php?action=query&format=json"
+                   "&generator=search&gsrnamespace=6&gsrlimit=8"
+                   "&gsrsearch=" + urllib.parse.quote(f"filetype:video {query}") +
+                   "&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=720")
+            req = urllib.request.Request(api, headers={"User-Agent": "ArgonRender/8.0"})
+            with urllib.request.urlopen(req, timeout=25) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            pages = (data.get("query") or {}).get("pages") or {}
+            for page in pages.values():
+                info = (page.get("imageinfo") or [{}])[0]
+                url = info.get("url") or ""
+                if url.lower().endswith((".mp4", ".webm")) and 20000 < int(info.get("size") or 0) < 60_000_000:
+                    print(f"[ffmpeg-runner] stock footage: {url}")
+                    if _download(url, dest, timeout=90):
+                        return True
+        except Exception as e:
+            print(f"[ffmpeg-runner] stock search fail '{query}': {e}")
+    return False
+
+def fetch_scene_image(prompt_text: str, dest: Path) -> bool:
+    rich = urllib.parse.quote(prompt_text + ", cinematic, detailed, moody lighting, photorealistic")
+    return _download(f"https://image.pollinations.ai/prompt/{rich}?width=720&height=1280&nologo=true", dest, timeout=60)
+
 def build_scene_clip(
     index: int,
     scene_image: Path | None,
@@ -66,10 +124,29 @@ def build_scene_clip(
     height: int = 1280,
 ) -> None:
     dur = max(float(duration_sec), 1.5)
+    # v8: pehle ASLI stock footage (photo slideshow nahi)
+    if not (scene_image and scene_image.exists()):
+        stock = out_clip.with_suffix(".stock.mp4")
+        if fetch_stock_footage(prompt_text, stock):
+            vf = (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                  f"crop={width}:{height},setsar=1,fps=30")
+            try:
+                run_cmd(["ffmpeg", "-y", "-stream_loop", "-1", "-t", f"{dur:.2f}", "-i", str(stock),
+                         "-vf", vf, "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                         "-preset", "veryfast", str(out_clip)])
+                print(f"[ffmpeg-runner] scene {index}: real stock footage use hua")
+                return
+            except Exception as e:
+                print(f"[ffmpeg-runner] stock clip fail: {e}")
+        img = out_clip.with_suffix(".jpg")
+        if fetch_scene_image(prompt_text, img):
+            scene_image = img
     if scene_image and scene_image.exists():
+        frames = int(dur * 30)
         vf = (
-            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},setsar=1,fps=30"
+            f"scale={width*2}:{height*2}:force_original_aspect_ratio=increase,"
+            f"crop={width*2}:{height*2},"
+            f"zoompan=z='min(zoom+0.0012,1.18)':d={frames}:s={width}x{height}:fps=30,setsar=1"
         )
         run_cmd([
             "ffmpeg", "-y",
@@ -171,14 +248,66 @@ def render_job(
     return output_mp4
 
 
-def http_json(url: str, method: str = "GET", payload: dict | None = None, token: str = "") -> dict:
-    headers = {"Content-Type": "application/json", "User-Agent": "ArgonRenderWorker/3.0"}
+def http_json(url: str, method: str = "GET", payload: dict | None = None, token: str = "", timeout: int = 30) -> dict:
+    headers = {"Content-Type": "application/json", "User-Agent": "ArgonRenderWorker/3.1"}
     if token:
         headers["X-Argon-Token"] = token
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def upload_mp4_to_worker(base_url: str, mp4_path: Path, job_id: str, token: str = "") -> str:
+    raw_bytes = mp4_path.read_bytes()
+    if not raw_bytes:
+        raise RuntimeError("Rendered MP4 file is empty")
+
+    chunk_limit = 3 * 1024 * 1024  # 3 MiB raw per POST (~4 MiB base64)
+    total_size = len(raw_bytes)
+    if total_size <= chunk_limit:
+        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        res = http_json(
+            f"{base_url}/api/files",
+            method="POST",
+            payload={
+                "id": job_id,
+                "filename": f"{job_id}.mp4",
+                "contentType": "video/mp4",
+                "dataBase64": b64,
+            },
+            token=token,
+            timeout=120,
+        )
+        public_url = str(res.get("url") or "").strip()
+        if not public_url.startswith(("http://", "https://")):
+            raise RuntimeError(f"Worker /api/files returned invalid url: {res}")
+        return public_url
+
+    total_chunks = math.ceil(total_size / chunk_limit)
+    public_url = ""
+    for idx in range(total_chunks):
+        part = raw_bytes[idx * chunk_limit : (idx + 1) * chunk_limit]
+        b64 = base64.b64encode(part).decode("ascii")
+        res = http_json(
+            f"{base_url}/api/files",
+            method="POST",
+            payload={
+                "uploadId": job_id,
+                "chunkIndex": idx,
+                "totalChunks": total_chunks,
+                "filename": f"{job_id}.mp4",
+                "contentType": "video/mp4",
+                "dataBase64": b64,
+            },
+            token=token,
+            timeout=120,
+        )
+        if res.get("url"):
+            public_url = str(res["url"]).strip()
+    if not public_url.startswith(("http://", "https://")):
+        raise RuntimeError("Chunked upload completed without public url")
+    return public_url
 
 
 def poll_worker_loop(worker_url: str, output_dir: Path, token: str, once: bool) -> None:
@@ -200,10 +329,12 @@ def poll_worker_loop(worker_url: str, output_dir: Path, token: str, once: bool) 
                         audio_path=None,
                         output_mp4=out_file,
                     )
+                    public_url = upload_mp4_to_worker(base, out_file, job_id, token=token)
+                    print(f"[ffmpeg-runner] Uploaded public MP4 -> {public_url}")
                     http_json(
                         f"{base}/api/video/jobs/{job_id}/complete",
                         method="POST",
-                        payload={"outputUrl": str(out_file.resolve())},
+                        payload={"outputUrl": public_url},
                         token=token,
                     )
                 except Exception as render_err:
@@ -218,7 +349,7 @@ def poll_worker_loop(worker_url: str, output_dir: Path, token: str, once: bool) 
                     print("[ffmpeg-runner] Queue empty.")
                     return
                 time.sleep(10)
-        except urllib.error.URLError as e:
+        except (urllib.error.URLError, Exception) as e:
             print(f"[ffmpeg-runner] Worker poll error: {e}")
             if once:
                 return
