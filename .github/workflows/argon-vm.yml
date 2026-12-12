@@ -1,0 +1,18 @@
+name: Argon VM
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/30 * * * *"
+concurrency:
+  group: argon-vm
+  cancel-in-progress: false
+jobs:
+  vm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Run Argon VM agent (poll Cloudflare queue)
+        run: timeout 1200 python3 vm-agent.py --poll-worker https://argon-ai-worker.tezdrop-apps.workers.dev || true
