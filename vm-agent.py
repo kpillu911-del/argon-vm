@@ -116,7 +116,7 @@ def poll_worker(worker_url: str, token: str) -> None:
     print(f"[vm-agent] Polling {base} for VM tasks...")
     while True:
         try:
-            headers = {"Content-Type": "application/json"}
+            headers = {"Content-Type": "application/json", "User-Agent": "ArgonVM/11.0 (GitHub Actions; +https://github.com/kpillu911-del/argon-vm)"}
             if token:
                 headers["X-Argon-Token"] = token
             req = urllib.request.Request(f"{base}/api/vm/claim", data=b"{}", headers=headers, method="POST")

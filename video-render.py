@@ -249,7 +249,7 @@ def render_job(
 
 
 def http_json(url: str, method: str = "GET", payload: dict | None = None, token: str = "", timeout: int = 30) -> dict:
-    headers = {"Content-Type": "application/json", "User-Agent": "ArgonRenderWorker/3.1"}
+    headers = {"Content-Type": "application/json", "User-Agent": "ArgonRenderWorker/11.0"}
     if token:
         headers["X-Argon-Token"] = token
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
