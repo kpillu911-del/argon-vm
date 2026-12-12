@@ -12,7 +12,15 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: Install ffmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-      - name: Run Argon VM agent (poll Cloudflare queue)
-        run: timeout 1200 python3 vm-agent.py --poll-worker https://argon-ai-worker.tezdrop-apps.workers.dev || true
+      - name: Install ffmpeg and espeak-ng
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg espeak-ng && pip install -q edge-tts
+      - name: Run Argon VM agent and Video renderer (parallel pollers)
+        run: |
+          WORKER_URL="https://argon-ai-worker.tezdrop-apps.workers.dev"
+          mkdir -p renders
+          timeout 1200 python3 -u vm-agent.py --poll-worker "$WORKER_URL" &
+          PID_VM=$!
+          timeout 1200 python3 -u video-render.py --poll-worker "$WORKER_URL" --output-dir ./renders &
+          PID_VID=$!
+          wait $PID_VM || true
+          wait $PID_VID || true
